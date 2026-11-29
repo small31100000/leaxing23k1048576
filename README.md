@@ -74,11 +74,11 @@ ffmpeg -i "任何歌.mp3" -ar 24000 -ac 1 -c:a pcm_s16le "任何歌.wav"
 基于上游 xiaozhi-esp32（我们基于的提交见补丁头部），应用到自己的工程：
 
 ```bash
-# 1. 打上游文件的补丁（在 xiaozhi-esp32 仓库根目录）
-git apply music-player-upstream.patch
+# 1. 打上游文件的补丁（假设本仓库与 xiaozhi-esp32 同级放置，在 xiaozhi-esp32 仓库根目录执行）
+git apply ../leaxing23k1048576/patches/music-player-upstream.patch
 
 # 2. 把两个新文件放进板级目录
-cp board/lckfb/szpi-esp32s3/sdcard_music_mcp_tool.* \
+cp ../leaxing23k1048576/board/lckfb/szpi-esp32s3/sdcard_music_mcp_tool.* \
    main/boards/lckfb/szpi-esp32s3/
 
 # 3. 照常编译烧录（板子选 lichuang-dev / szpi-esp32s3）
@@ -105,7 +105,7 @@ idf.py build
 
 - [x] TF 卡 + 中文文件名
 - [x] 播放引擎 + 蓄水池，42 分钟不断
-- [ ] 唤醒词「阿星」（正在编译，v2 分区表原生支持，multinet 模型打包进 assets.bin）
+- [ ] 唤醒词「阿星」（固件已编译通过：`custom wake word: a xing (阿星)`，multinet 模型已打包进 assets.bin；待烧录验证）
 - [ ] MP3 解码病灶对照实验
 - [ ] 对话时音乐卡顿的优先级调参
 
