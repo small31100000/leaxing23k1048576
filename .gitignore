@@ -1,0 +1,11 @@
+# 日志不入库
+*.log
+*_log.txt
+
+# 本地工具
+__pycache__/
+*.bak-*
+
+# 系统杂物
+.DS_Store
+Thumbs.db

@@ -1,0 +1,394 @@
+diff --git a/main/audio/audio_codec.cc b/main/audio/audio_codec.cc
+index 03e2baa..8807cf3 100644
+--- a/main/audio/audio_codec.cc
++++ b/main/audio/audio_codec.cc
+@@ -3,8 +3,10 @@
+ #include "settings.h"
+ 
+ #include <esp_log.h>
++#include <esp_timer.h>
+ #include <cstring>
+-#include <driver/i2s_common.h>
++#include <algorithm>
++#include <chrono>
+ 
+ #define TAG "AudioCodec"
+ 
+@@ -14,8 +16,168 @@ AudioCodec::AudioCodec() {
+ AudioCodec::~AudioCodec() {
+ }
+ 
++// 第一次真的要用喇叭时才起混音任务，不占空闲资源
++void AudioCodec::EnsureMixerStarted() {
++#if !AXING_ENABLE_MIXER
++    return;   // 开关 = 0：不起混音任务，谁都不来碰喇叭
++#else
++    std::lock_guard<std::mutex> start_lock(mix_start_mutex_);
++    if (mixer_started_) return;
++    mixer_started_ = true;
++    xTaskCreate([](void* arg) {
++        static_cast<AudioCodec*>(arg)->MixerTask();
++        vTaskDelete(nullptr);
++    }, "audio_mixer", 3072, this, 4, nullptr);
++#endif
++}
++
++// 混音任务：把说话声和音乐合成一路，写进喇叭。
++// 说话时音乐压到三成，说完 200ms 后开始往回升——音乐不断，只是让路。
++void AudioCodec::MixerTask() {
++    std::vector<int16_t> out;
++    out.reserve(kMixChunkSamples);
++
++    while (true) {
++        std::unique_lock<std::mutex> lock(mix_mutex_);
++        mix_cv_.wait(lock, [this]() {
++            return !speech_queue_.empty() || !music_queue_.empty();
++        });
++
++        size_t sp = std::min(speech_queue_.size(), (size_t)kMixChunkSamples);
++        size_t mu = std::min(music_queue_.size(), (size_t)kMixChunkSamples);
++        // 两路都有声：只取"较少的那一路"来配对，多出来的留到下一块。
++        // 关键——两路推进的时间必须严格相等，谁也不能被拖慢。
++        // （旧写法取较大的那一路凑长度，说话时音乐就等于被放慢；
++        //   放慢一点点不要紧，但积少成多，几轮之后音乐队列就攒满了，
++        //   攒满就开始整块整块地丢，听着正是"聊两个回合歌没声了"。）
++        size_t n = (sp > 0 && mu > 0) ? std::min(sp, mu) : (sp > mu ? sp : mu);
++        if (n == 0) {
++            continue;
++        }
++
++        // 目标音量：最近 200ms 有人说话 → 三成；否则 → 十成。
++        int64_t now = esp_timer_get_time();
++        bool someone_speaking = (now - last_speech_us_.load()) < 200000;
++        float target_gain = someone_speaking ? 0.3f : 1.0f;
++
++        out.assign(n, 0);
++        for (size_t i = 0; i < n; ++i) {
++            int32_t mixed = 0;
++            if (!music_queue_.empty()) {
++                mixed = (int32_t)((float)music_queue_.front() * music_gain_);
++                music_queue_.pop_front();
++                // 音乐音量按样本慢慢挪：一次挪一点点，听不出来，也不会爆音
++                if (music_gain_ < target_gain) {
++                    music_gain_ += kGainStep;
++                    if (music_gain_ > target_gain) music_gain_ = target_gain;
++                } else if (music_gain_ > target_gain) {
++                    music_gain_ -= kGainStep;
++                    if (music_gain_ < target_gain) music_gain_ = target_gain;
++                }
++            }
++            if (!speech_queue_.empty()) {
++                mixed += (int32_t)speech_queue_.front();
++                speech_queue_.pop_front();
++            }
++            if (mixed > 32767) mixed = 32767;
++            if (mixed < -32768) mixed = -32768;
++            out[i] = (int16_t)mixed;
++        }
++        lock.unlock();
++
++        mix_cv_.notify_all();   // 水位降了，通知等着放水/关门的人
++        Write(out.data(), (int)out.size());
++    }
++}
++
++// 说话 / 提示音出口：平时直接写喇叭；有歌在放时改走混音器，歌自动让路
+ void AudioCodec::OutputData(std::vector<int16_t>& data) {
+-    Write(data.data(), data.size());
++#if !AXING_ENABLE_MIXER
++    // 开关 = 0：不走混音，直接写喇叭（老路子，最稳）
++    Write(data.data(), (int)data.size());
++    return;
++#else
++    if (!music_active_.load()) {
++        Write(data.data(), (int)data.size());
++        return;
++    }
++
++    last_speech_us_.store(esp_timer_get_time());
++    EnsureMixerStarted();
++
++    std::unique_lock<std::mutex> lock(mix_mutex_);
++    // 说话不许丢；排不下就等一会儿（最多 30ms），绝不把对话卡长
++    mix_cv_.wait_for(lock, std::chrono::milliseconds(30), [this, &data]() {
++        return speech_queue_.size() + data.size() <= kSpeechQueueLimit || !music_active_.load();
++    });
++    if (music_active_.load()) {
++        speech_queue_.insert(speech_queue_.end(), data.begin(), data.end());
++        mix_cv_.notify_all();
++        return;
++    }
++    // 等的时候歌停了：直接自己写，别丢话
++    lock.unlock();
++    Write(data.data(), (int)data.size());
++#endif
++}
++
++// 音乐出口：往混音器里灌水（只灌不写，写由混音任务统一做）
++void AudioCodec::OutputMusicData(std::vector<int16_t>& data) {
++#if !AXING_ENABLE_MIXER
++    // 开关 = 0：音乐不走混音，也直接写喇叭（和说话走同一条老路）
++    // 但必须留下这个记号：AudioService 的省电检查靠它判断"喇叭正在放音乐"，
++    // 没有它 15 秒后会被省电关掉功放——那测出来的就不是混音的毛病了。
++    music_active_.store(true);
++    Write(data.data(), (int)data.size());
++    return;
++#else
++    music_active_.store(true);
++    // 注意：这里【不】动 last_speech_us_。它只代表"真有人在说话"。
++    // 音乐如果也去刷新它，混音器就会永远以为有人在讲话，
++    // 于是歌一直压在音量三成，而且再也不回升。
++    EnsureMixerStarted();
++
++    std::unique_lock<std::mutex> lock(mix_mutex_);
++    // 这里必须"等",不能"丢"。蓄水池(ring buffer)才是存水的地方;
++    // 这个队列只是把水递到喇叭手上的那一小段。递不下就等混音任务来舀。
++    // 一旦在这里丢数据,整首歌就会以远快于真实时间的速度被消化掉,
++    // 听起来正是"聊两个回合,歌就没声了"。
++    mix_cv_.wait(lock, [this, &data]() {
++        return music_queue_.size() + data.size() <= kMixQueueLimit || !music_active_.load();
++    });
++    if (music_active_.load()) {
++        music_queue_.insert(music_queue_.end(), data.begin(), data.end());
++    }
++    // 这一句是命门：必须叫醒混音任务来舀水。
++    // 少了它，混音器一直在等"有人喊我"，水放进来了它却还在睡——
++    // 结果就是：阿星一说话它就醒一下（说话那条路会喊），
++    // 说完话它又睡死，歌就断在那儿。听起来正是"聊两个回合，歌没声了"。
++    mix_cv_.notify_all();
++#endif
++}
++
++// 一段歌放完了：等池子里的水舀干净，再关掉音乐通道
++void AudioCodec::NotifyMusicFinished() {
++    std::unique_lock<std::mutex> lock(mix_mutex_);
++    // 最多等 1 秒把尾巴放干净，防止极端情况下卡死放歌任务
++    mix_cv_.wait_for(lock, std::chrono::milliseconds(1000), [this]() {
++        return music_queue_.empty();
++    });
++    music_active_.store(false);
++    music_gain_ = 1.0f;
++    lock.unlock();
++    mix_cv_.notify_all();
++}
++
++// 立刻停歌：池子里的水直接倒掉，不等它放完
++void AudioCodec::AbortMusic() {
++    {
++        std::lock_guard<std::mutex> lock(mix_mutex_);
++        music_queue_.clear();
++        music_active_.store(false);
++        music_gain_ = 1.0f;
++    }
++    mix_cv_.notify_all();
+ }
+ 
+ bool AudioCodec::InputData(std::vector<int16_t>& data) {
+@@ -40,7 +202,7 @@ void AudioCodec::Start() {
+ void AudioCodec::SetOutputVolume(int volume) {
+     output_volume_ = volume;
+     ESP_LOGI(TAG, "Set output volume to %d", output_volume_);
+-    
++
+     Settings settings("audio", true);
+     settings.SetInt("output_volume", output_volume_);
+ }
+@@ -64,4 +226,4 @@ void AudioCodec::EnableOutput(bool enable) {
+     }
+     output_enabled_ = enable;
+     ESP_LOGI(TAG, "Set output enable to %s", enable ? "true" : "false");
+-}
++}
+\ No newline at end of file
+diff --git a/main/audio/audio_codec.h b/main/audio/audio_codec.h
+index a267dbb..8cebcbc 100644
+--- a/main/audio/audio_codec.h
++++ b/main/audio/audio_codec.h
+@@ -9,9 +9,20 @@
+ #include <vector>
+ #include <string>
+ #include <functional>
++#include <deque>
++#include <mutex>
++#include <condition_variable>
++#include <atomic>
++#include <cstdint>
+ 
+ #include "board.h"
+ 
++// ========== 混音总开关（阿星 2026-11-29 加的排查开关）==========
++// 1 = 打开混音：说话时音乐压低不断，两路合成一路写喇叭
++// 0 = 关掉混音：回到老路子，谁要出声谁直接写喇叭（歌会断断续续，但不会"自己停"）
++// 用来分清"歌放到一半没了"到底是混音器的毛病，还是更底下那一层。
++#define AXING_ENABLE_MIXER 0
++
+ #define AUDIO_CODEC_DMA_DESC_NUM 6
+ #define AUDIO_CODEC_DMA_FRAME_NUM 240
+ 
+@@ -28,13 +39,24 @@ class AudioCodec {
+ public:
+     AudioCodec();
+     virtual ~AudioCodec();
+-    
++
+     virtual void SetOutputVolume(int volume);
+     virtual void SetInputGain(float gain);
+     virtual void EnableInput(bool enable);
+     virtual void EnableOutput(bool enable);
+ 
++    // 说话 / 提示音的出口（原来就有，调用方不用改）
+     virtual void OutputData(std::vector<int16_t>& data);
++
++    // 音乐的出口：和说话声在软件里合成一路再写喇叭。
++    // 有人说话时音乐自动压到三成，说完再慢慢升回来——音乐从头到尾不断。
++    virtual void OutputMusicData(std::vector<int16_t>& data);
++    // 一段音乐放完了：把池子里剩的放干净，再关掉音乐通道
++    void NotifyMusicFinished();
++    // 立刻停歌（按 B 键）：池子里的水分不要了，马上关闸
++    void AbortMusic();
++    bool music_active() const { return music_active_.load(); }
++
+     virtual bool InputData(std::vector<int16_t>& data);
+     virtual void Start();
+ 
+@@ -64,8 +86,35 @@ protected:
+     int output_volume_ = 70;
+     float input_gain_ = 0.0;
+ 
++    // ---------- 混音：一个喇叭，两路声音 ----------
++    // 说话声和音乐各自排队，由混音任务合成一路再写喇叭。
++    // 说话时音乐音量压到三成，不说话时慢慢回到原音量；音乐一直不断。
++    static constexpr int kMixChunkSamples = 240;      // 每次混 10 毫秒（24kHz）
++    // 音乐队列：400 毫秒。必须明显大于每块音乐的 2400 个样本（100 毫秒）——
++    // 否则"一块比整个池子还大"，每次灌水都被判成塞不下，整块丢掉；
++    // 那种错法听上去就是：刚开始还好，聊两个回合歌就没了。
++    static constexpr size_t kMixQueueLimit = 9600;
++    // 说话队列：1 秒。正常永远用不到，只是防止极端卡顿把说话拖长。
++    static constexpr size_t kSpeechQueueLimit = 24000;
++    // 音乐音量每个采样挪多少：一块 240 采样约合 5%，与原来的"每块 5%"等效。
++    // 按采样挪是为了让"压低/回升"是一条平滑的斜线，不是一级一级的台阶。
++    static constexpr float kGainStep = 0.05f / (float)kMixChunkSamples;
++
++    std::mutex mix_mutex_;
++    std::mutex mix_start_mutex_;
++    std::condition_variable mix_cv_;
++    std::deque<int16_t> music_queue_;
++    std::deque<int16_t> speech_queue_;
++    std::atomic<bool> music_active_{false};
++    bool mixer_started_ = false;
++    float music_gain_ = 1.0f;
++    std::atomic<int64_t> last_speech_us_{0};
++
++    void EnsureMixerStarted();
++    void MixerTask();
++
+     virtual int Read(int16_t* dest, int samples) = 0;
+     virtual int Write(const int16_t* data, int samples) = 0;
+ };
+ 
+-#endif // _AUDIO_CODEC_H
++#endif // _AUDIO_CODEC_H
+\ No newline at end of file
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 358a094..f698a41 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -846,8 +846,10 @@ void AudioService::CheckAndUpdateAudioPowerState() {
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
+     }
+     if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled()) {
+-        // Keep TX clock when duplex RX is active; otherwise RX may stall on some boards.
+-        if (!(codec_->duplex() && codec_->input_enabled())) {
++        // 音乐在放：喇叭是音乐在用的，绝不能掐；顺便把它算作"输出活动"
++        if (codec_->music_active()) {
++            last_output_time_ = now;
++        } else if (!(codec_->duplex() && codec_->input_enabled())) {
+             codec_->EnableOutput(false);
+         }
+     }
+@@ -882,4 +884,4 @@ bool AudioService::InitializeAudioEngine() {
+     audio_engine_initialized_ = true;
+     audio_engine_->EnableDeviceAec(device_aec_enabled_);
+     return true;
+-}
++}
+\ No newline at end of file
+diff --git a/main/boards/lckfb/szpi-esp32s3/config.json b/main/boards/lckfb/szpi-esp32s3/config.json
+index 3ad1c11..d8743eb 100644
+--- a/main/boards/lckfb/szpi-esp32s3/config.json
++++ b/main/boards/lckfb/szpi-esp32s3/config.json
+@@ -6,8 +6,11 @@
+         {
+             "name": "lichuang-dev",
+             "sdkconfig_append": [
+-                "CONFIG_USE_DEVICE_AEC=y"
++                "CONFIG_USE_DEVICE_AEC=y",
++                "CONFIG_FATFS_LFN_HEAP=y",
++                "CONFIG_FATFS_CODEPAGE_936=y",
++                "CONFIG_FATFS_API_ENCODING_UTF_8=y"
+             ]
+         }
+     ]
+-}
++}
+\ No newline at end of file
+diff --git a/main/boards/lckfb/szpi-esp32s3/lichuang_dev_board.cc b/main/boards/lckfb/szpi-esp32s3/lichuang_dev_board.cc
+index 2094f16..0c83fa2 100644
+--- a/main/boards/lckfb/szpi-esp32s3/lichuang_dev_board.cc
++++ b/main/boards/lckfb/szpi-esp32s3/lichuang_dev_board.cc
+@@ -5,10 +5,12 @@
+ #include "application.h"
+ #include "button.h"
+ #include "config.h"
++#include <esp_timer.h>
+ #include "i2c_device.h"
+ #include "esp32_camera.h"
+ #include "mcp_server.h"
+ #include "press_to_talk_mcp_tool.h"
++#include "sdcard_music_mcp_tool.h"
+ 
+ #include <esp_log.h>
+ #include <esp_lcd_panel_vendor.h>
+@@ -102,6 +104,14 @@ private:
+ 
+     void InitializeButtons() {
+         boot_button_.OnClick([this]() {
++            // GPIO0 is also the UART download strap pin. Opening the serial port
++            // wiggles DTR/RTS, which looks exactly like a click on this button,
++            // so the box would jump into WiFi config mode 1.5s after boot and
++            // never connect. Ignore button events during the first 5 seconds.
++            if (esp_timer_get_time() < 5000000LL) {
++                ESP_LOGW(TAG, "boot button ignored in first 5s (uart strap glitch)");
++                return;
++            }
+             auto& app = Application::GetInstance();
+             // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
+             if (app.GetDeviceState() == kDeviceStateStarting) {
+@@ -110,6 +120,10 @@ private:
+             }
+             // In press-to-talk mode the click event is handled by press down/up
+             if (!press_to_talk_tool_ || !press_to_talk_tool_->IsPressToTalkEnabled()) {
++                // 正在放歌：这一下按钮当"停歌"用，不去打断聊天状态
++                if (StopSdCardMusicNow()) {
++                    return;
++                }
+                 app.ToggleChatState();
+             }
+         });
+@@ -277,6 +291,9 @@ private:
+         // Allow switching between press-to-talk (长按说话) and click-to-talk (单击唤醒)
+         press_to_talk_tool_ = new PressToTalkMcpTool();
+         press_to_talk_tool_->Initialize();
++
++        // 阿星 × 手偶计划：TF 卡音乐工具（self.sdcard.status / self.music.list / self.music.play）
++        InitializeSdCardMusicTools();
+     }
+ 
+ public:
+@@ -313,4 +330,4 @@ public:
+     }
+ };
+ 
+-DECLARE_BOARD(LichuangDevBoard);
++DECLARE_BOARD(LichuangDevBoard);
+\ No newline at end of file
