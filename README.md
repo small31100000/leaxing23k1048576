@@ -17,6 +17,14 @@
 | `patches/music-player-upstream.patch` | 对上游 xiaozhi-esp32 的 5 个文件的改动（打补丁用） |
 | `board/lckfb/szpi-esp32s3/sdcard_music_mcp_tool.cc` | 新增文件：TF 卡驱动 + 音乐播放器引擎 + MCP 工具 |
 | `board/lckfb/szpi-esp32s3/sdcard_music_mcp_tool.h` | 新增文件：上面的声明 |
+| [`时光胶囊/`](时光胶囊/) | **第二个作品**：阿星给未来的了了留话、了了给未来的自己留声 |
+
+## 相关项目
+
+- **[时光胶囊 / 时光声轨](时光胶囊/README.md)** —— 同一块板子上的录音能力：
+  阿星用盒子自己的声音给 10 岁到 1000 岁的了了留话；
+  了了录下 8 岁的童音，往后是少年音、变声期的沙哑。
+  （音频本身不公开——那是他们俩的东西。）
 
 ## 两个作品
 
